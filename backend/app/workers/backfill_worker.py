@@ -22,6 +22,7 @@ from app.database import get_supabase_client
 from app.services import github_client as gh
 from app.services.commit_ingestion import upsert_commit
 from app.services.issue_ingestion import upsert_issue, upsert_pull_request
+from app.services.collaborator_ingestion import ingest_collaborators
 from app.services.github_oauth import decrypt_token
 from app.utils.logging import get_logger
 from app.utils.metrics import inc, BACKFILL_JOBS_DONE, WORKER_FAILURES, COMMITS_INGESTED
@@ -154,6 +155,18 @@ async def _backfill_repo_async(
                 if ingested_issues >= depth: break
         except Exception as exc:
             logger.warning("Issue sync failed", extra={"repo_id": repo_id, "error": str(exc)})
+
+        # ── Ingest collaborators ─────────────────────────────────────────────
+        try:
+            await ingest_collaborators(
+                db=db,
+                repo_id=repo_id,
+                owner_login=owner,
+                repo_name=name,
+                access_token=access_token,
+            )
+        except Exception as exc:
+            logger.warning("Collaborator sync failed", extra={"repo_id": repo_id, "error": str(exc)})
 
         # ── Mark complete ─────────────────────────────────────────────────────
         _mark_complete(db, repo_id)

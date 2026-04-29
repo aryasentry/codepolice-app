@@ -97,7 +97,7 @@ def create_app() -> FastAPI:
         )
 
     # ── Routers ───────────────────────────────────────────────────────────────
-    from app.routers import analytics, auth, health, repos, webhooks, collaboration, ai, tasks, codepolice
+    from app.routers import analytics, auth, health, repos, webhooks, collaboration, ai, tasks, codepolice, projects, groupchat, risks, live_coding, milestones, code_index
 
     app.include_router(health.router)          # /health/live, /health/ready, /metrics
     app.include_router(auth.router)            # /auth/*
@@ -108,6 +108,12 @@ def create_app() -> FastAPI:
     app.include_router(ai.router)              # /ai/*
     app.include_router(tasks.router)           # /tasks/*
     app.include_router(codepolice.router)      # /codepolice/*
+    app.include_router(projects.router)        # /projects/*
+    app.include_router(groupchat.router)       # /groupchat/*
+    app.include_router(risks.router)           # /risks/*
+    app.include_router(live_coding.router)     # /live-coding/*
+    app.include_router(milestones.router)      # /milestones/*
+    app.include_router(code_index.router)      # /code-index/*
 
     logger.info("All routers registered")
     return app

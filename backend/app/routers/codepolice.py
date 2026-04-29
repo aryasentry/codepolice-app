@@ -15,10 +15,12 @@ from __future__ import annotations
 
 from typing import Any
 
+import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 from supabase import Client
 
+from app.config import get_settings
 from app.database import get_db
 from app.routers.auth import get_current_user
 from app.utils.logging import get_logger
@@ -81,6 +83,51 @@ class LiveSnapshotResponse(BaseModel):
     latest_alignment: AlignmentSnapshotOut | None = None
     recent_descriptions: list[FileDescriptionOut] = []
     score_history: list[AlignmentSnapshotOut] = []
+
+
+class CodePoliceHealthResponse(BaseModel):
+    status: str
+    model: str | None = None
+    faiss_connected: bool = False
+    raw: dict = {}
+
+    model_config = {"from_attributes": True}
+
+
+class SearchResult(BaseModel):
+    score: float | None = None
+    file_path: str | None = None
+    summary: str | None = None
+    description: str | None = None
+    classification: str | None = None
+    on_task_score: float | None = None
+    metadata: dict = {}
+
+    model_config = {"from_attributes": True}
+
+
+class SearchResponse(BaseModel):
+    query: str
+    results: list[SearchResult] = []
+    total: int = 0
+
+    model_config = {"from_attributes": True}
+
+
+class DescribeRequest(BaseModel):
+    diff: str
+    file_path: str | None = None
+    context: str | None = None
+
+
+class DescribeResponse(BaseModel):
+    summary: str | None = None
+    description: str | None = None
+    classification: str | None = None
+    on_task_score: float | None = None
+    raw: dict = {}
+
+    model_config = {"from_attributes": True}
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -278,3 +325,156 @@ async def get_recent_changes(
         file_path = fc.get("file_path") if isinstance(fc, dict) else None
         descriptions.append(FileDescriptionOut(**d, file_path=file_path))
     return descriptions
+
+
+# ── CodePolice Extension Server Proxy Endpoints ──────────────────────────────
+# These forward requests to the CodePolice Node.js server running at localhost:3141
+
+@router.get("/{repo_id}/ext/health", response_model=CodePoliceHealthResponse)
+async def get_extension_health(
+    repo_id: str,
+    current_user: dict = Depends(get_current_user),
+    db: Client = Depends(get_db),
+) -> CodePoliceHealthResponse:
+    """Check the health of the CodePolice extension stack (server + Ollama + FAISS)."""
+    _verify_repo_ownership(db, repo_id, current_user["id"])
+    settings = get_settings()
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            resp = await client.get(f"{settings.codepolice_server_url}/health")
+            resp.raise_for_status()
+            data = resp.json()
+        return CodePoliceHealthResponse(
+            status=data.get("status", "unknown"),
+            model=data.get("model") or data.get("ollama_model"),
+            faiss_connected=bool(data.get("faiss_connected") or data.get("faiss")),
+            raw=data,
+        )
+    except httpx.ConnectError:
+        return CodePoliceHealthResponse(
+            status="offline",
+            faiss_connected=False,
+            raw={"error": "CodePolice server not reachable"},
+        )
+    except Exception as e:
+        logger.warning("CodePolice health check failed: %s", e)
+        return CodePoliceHealthResponse(
+            status="error",
+            raw={"error": str(e)},
+        )
+
+
+@router.post("/{repo_id}/ext/search", response_model=SearchResponse)
+async def semantic_search_changes(
+    repo_id: str,
+    query: str = Query(..., min_length=1, max_length=500),
+    limit: int = Query(10, ge=1, le=50),
+    current_user: dict = Depends(get_current_user),
+    db: Client = Depends(get_db),
+) -> SearchResponse:
+    """Semantic search through code change history using the FAISS vector index
+    via the CodePolice server."""
+    _verify_repo_ownership(db, repo_id, current_user["id"])
+    settings = get_settings()
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.post(
+                f"{settings.codepolice_server_url}/search",
+                json={"query": query, "limit": limit},
+            )
+            resp.raise_for_status()
+            data = resp.json()
+
+        results = []
+        for item in (data.get("results") or data if isinstance(data, list) else []):
+            results.append(SearchResult(
+                score=item.get("score"),
+                file_path=item.get("file_path") or item.get("filePath"),
+                summary=item.get("summary"),
+                description=item.get("description"),
+                classification=item.get("classification"),
+                on_task_score=item.get("on_task_score") or item.get("onTaskScore"),
+                metadata={k: v for k, v in item.items()
+                          if k not in ("score", "file_path", "filePath", "summary",
+                                       "description", "classification", "on_task_score",
+                                       "onTaskScore")},
+            ))
+
+        return SearchResponse(query=query, results=results[:limit], total=len(results))
+    except httpx.ConnectError:
+        raise HTTPException(
+            status_code=503,
+            detail="CodePolice server is not reachable. Make sure the extension is running.",
+        )
+    except httpx.HTTPStatusError as e:
+        raise HTTPException(status_code=e.response.status_code, detail=str(e))
+    except Exception as e:
+        logger.error("Semantic search failed: %s", e)
+        raise HTTPException(status_code=500, detail=f"Search failed: {e}")
+
+
+@router.post("/{repo_id}/ext/describe", response_model=DescribeResponse)
+async def describe_diff(
+    repo_id: str,
+    body: DescribeRequest,
+    current_user: dict = Depends(get_current_user),
+    db: Client = Depends(get_db),
+) -> DescribeResponse:
+    """Send a code diff to the CodePolice server for AI-powered description
+    using the local Ollama model."""
+    _verify_repo_ownership(db, repo_id, current_user["id"])
+    settings = get_settings()
+    try:
+        payload: dict[str, Any] = {"diff": body.diff}
+        if body.file_path:
+            payload["filePath"] = body.file_path
+        if body.context:
+            payload["context"] = body.context
+
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            resp = await client.post(
+                f"{settings.codepolice_server_url}/describe",
+                json=payload,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+
+        return DescribeResponse(
+            summary=data.get("summary"),
+            description=data.get("description"),
+            classification=data.get("classification"),
+            on_task_score=data.get("on_task_score") or data.get("onTaskScore"),
+            raw=data,
+        )
+    except httpx.ConnectError:
+        raise HTTPException(
+            status_code=503,
+            detail="CodePolice server is not reachable. Make sure the extension is running.",
+        )
+    except httpx.HTTPStatusError as e:
+        raise HTTPException(status_code=e.response.status_code, detail=str(e))
+    except Exception as e:
+        logger.error("Describe failed: %s", e)
+        raise HTTPException(status_code=500, detail=f"Description failed: {e}")
+
+
+@router.post("/{repo_id}/ext/flush")
+async def flush_chunks(
+    repo_id: str,
+    current_user: dict = Depends(get_current_user),
+    db: Client = Depends(get_db),
+) -> dict[str, Any]:
+    """Force the CodePolice server to seal all open chunks and prepare them
+    for vector indexing so recent changes become searchable immediately."""
+    _verify_repo_ownership(db, repo_id, current_user["id"])
+    settings = get_settings()
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.post(f"{settings.codepolice_server_url}/flush")
+            resp.raise_for_status()
+            return resp.json()
+    except httpx.ConnectError:
+        raise HTTPException(status_code=503, detail="CodePolice server is not reachable")
+    except Exception as e:
+        logger.error("Flush failed: %s", e)
+        raise HTTPException(status_code=500, detail=f"Flush failed: {e}")

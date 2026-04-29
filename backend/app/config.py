@@ -8,15 +8,20 @@ Never hard-code secrets — always use .env or your secrets manager.
 from __future__ import annotations
 
 from functools import lru_cache
+from pathlib import Path
 from typing import Literal
 
 from pydantic import Field, computed_field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+# Look for .env in the backend dir first, then one level up (Webathon4/.env)
+_HERE = Path(__file__).resolve().parent.parent  # backend/
+_ENV_FILES = [_HERE / ".env", _HERE.parent / ".env"]
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
-        env_file=".env",
+        env_file=[str(p) for p in _ENV_FILES if p.exists()],
         env_file_encoding="utf-8",
         case_sensitive=False,
         extra="ignore",
@@ -61,8 +66,25 @@ class Settings(BaseSettings):
     jwt_algorithm: str = "HS256"
     jwt_expiry_minutes: int = 60 * 24 * 7  # 7 days
 
-    # ── Gemini AI ────────────────────────────────────────────────────────────
-    gemini_api_key: str = Field(default="", description="Google Gemini API key for AI chat")
+    # ── AI ─────────────────────────────────────────────────────────────────────
+    gemini_api_key: str = Field(default="", description="Google Gemini API key")
+    openai_api_key: str = Field(default="", description="OpenAI API key for AI chat")
+    openai_model: str = Field(default="gpt-4o-mini", description="OpenAI model to use")
+
+    # ── Neo4j ────────────────────────────────────────────────────────────────
+    neo4j_uri: str = Field(default="bolt://localhost:7687", description="Neo4j Bolt URI")
+    neo4j_user: str = Field(default="neo4j", description="Neo4j username")
+    neo4j_password: str = Field(default="", description="Neo4j password")
+
+    # ── CodePolice Extension Server ──────────────────────────────────────────
+    codepolice_server_url: str = Field(
+        default="http://localhost:3141",
+        description="URL of the CodePolice VS Code extension server",
+    )
+    codepolice_faiss_url: str = Field(
+        default="http://localhost:3142",
+        description="URL of the CodePolice FAISS vector search service",
+    )
 
     # ── Backfill ─────────────────────────────────────────────────────────────
     backfill_depth: int = 200  # default commit depth per repo

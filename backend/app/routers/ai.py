@@ -1,7 +1,7 @@
 """
-UGIE AI Router — Gemini-powered chat endpoint
-──────────────────────────────────────────────
-POST /ai/chat         — Streaming chat with Gemini, repo-context aware
+UGIE AI Router — OpenAI-powered chat endpoint
+───────────────────────────────────────────────
+POST /ai/chat         — Streaming chat with GPT-4o-mini, repo-context aware
 POST /ai/task-create  — Extract task from conversation & save to DB
 """
 
@@ -42,14 +42,17 @@ class RepoContext(BaseModel):
     open_issues: Optional[int] = None
     open_prs: Optional[int] = None
     dormant_days: Optional[int] = None
-    top_contributors: Optional[list[dict]] = None  # [{login, commits}]
+    top_contributors: Optional[list[dict]] = None
     collaborators: Optional[list[dict]] = None
-    current_view: Optional[str] = None  # The page/section the user currently has open
+    current_view: Optional[str] = None   # page/tab currently open
+    page_content: Optional[str] = None  # visible text scraped from that page
 
 
 class ChatRequest(BaseModel):
     messages: list[ChatMessage]
     context: Optional[RepoContext] = None
+    frontend_project_id: Optional[str] = None   # used to look up code index store
+    use_code_index: bool = False                 # if True, use Gemini File Search
 
 
 class TaskCreateRequest(BaseModel):
@@ -111,8 +114,14 @@ Capabilities you have:
     if context.current_view:
         ctx_parts.append(
             f"\n**Currently open page:** {context.current_view}\n"
-            "The user is looking at this section right now. Tailor your response to be "
-            "especially relevant to what they are viewing."
+            "The user is viewing this section right now — tailor your response accordingly."
+        )
+
+    if context.page_content:
+        snippet = context.page_content[:2000]
+        ctx_parts.append(
+            f"\n**Visible page content (what the user can see):**\n```\n{snippet}\n```\n"
+            "Reference specifics from this content when relevant."
         )
 
     ctx_parts.append(
@@ -123,46 +132,103 @@ Capabilities you have:
     return base + "\n".join(ctx_parts)
 
 
-# ─── Streaming Generator ─────────────────────────────────────────────────────
+# ─── OpenAI Streaming Generator ──────────────────────────────────────────────
 
-async def gemini_stream(request: ChatRequest, user: dict):
-    """Yields Server-Sent Events with Gemini token chunks."""
+async def openai_stream(request: ChatRequest, user: dict):
+    """Yields SSE chunks from the OpenAI streaming API."""
     try:
-        import google.generativeai as genai
+        from openai import AsyncOpenAI
+
+        api_key = settings.openai_api_key
+        if not api_key:
+            yield f"data: {json.dumps({'error': 'OPENAI_API_KEY not configured'})}\n\n"
+            return
+
+        client = AsyncOpenAI(api_key=api_key)
+        system_prompt = build_system_prompt(request.context)
+
+        openai_messages: list[dict] = [{"role": "system", "content": system_prompt}]
+        for msg in request.messages:
+            role = "assistant" if msg.role in ("assistant", "model") else "user"
+            openai_messages.append({"role": role, "content": msg.content})
+
+        stream = await client.chat.completions.create(
+            model=settings.openai_model,
+            messages=openai_messages,
+            stream=True,
+            max_tokens=2048,
+        )
+
+        async for chunk in stream:
+            delta = chunk.choices[0].delta if chunk.choices else None
+            if delta and delta.content:
+                payload = json.dumps({"text": delta.content})
+                yield f"data: {payload}\n\n"
+
+        yield f"data: {json.dumps({'done': True})}\n\n"
+
+    except Exception as exc:
+        logger.error("OpenAI stream error", extra={"error": str(exc), "user": user.get("login")})
+        yield f"data: {json.dumps({'error': str(exc)})}\n\n"
+
+
+# ─── Gemini Streaming Generator ─────────────────────────────────────────────────
+
+async def gemini_stream_with_file_search(request: ChatRequest, user: dict, store_name: str):
+    """Yields SSE chunks from the Gemini API, grounded in the File Search store."""
+    try:
+        from google import genai  # type: ignore
+        from google.genai import types  # type: ignore
 
         api_key = settings.gemini_api_key
         if not api_key:
             yield f"data: {json.dumps({'error': 'GEMINI_API_KEY not configured'})}\n\n"
             return
 
-        genai.configure(api_key=api_key)
+        client = genai.Client(api_key=api_key)
+        system_prompt = build_system_prompt(request.context)
 
-        model = genai.GenerativeModel(
-            model_name="gemini-2.5-flash",
-            system_instruction=build_system_prompt(request.context),
+        # Build conversation for Gemini
+        last_user_msg = next(
+            (m.content for m in reversed(request.messages) if m.role == "user"), ""
+        )
+        history_text = "\n".join(
+            f"{m.role.upper()}: {m.content}" for m in request.messages[:-1]
+        )
+        full_question = (
+            f"{system_prompt}\n\n" +
+            (f"Previous conversation:\n{history_text}\n\n" if history_text else "") +
+            f"User: {last_user_msg}"
         )
 
-        # Build Gemini conversation history (all but the last message)
-        history = []
-        for msg in request.messages[:-1]:
-            history.append({
-                "role": "user" if msg.role == "user" else "model",
-                "parts": [msg.content],
-            })
+        response = client.models.generate_content(
+            model="gemini-2.5-flash",
+            contents=full_question,
+            config=types.GenerateContentConfig(
+                tools=[
+                    types.Tool(
+                        file_search=types.FileSearch(
+                            file_search_store_names=[store_name]
+                        )
+                    )
+                ]
+            ),
+        )
 
-        chat = model.start_chat(history=history)
+        answer = response.text or ""
 
-        # Stream the last user message
-        last_msg = request.messages[-1].content
-        response = chat.send_message(last_msg, stream=True)
+        # Append grounding sources
+        grounding = response.candidates[0].grounding_metadata if response.candidates else None
+        if grounding and grounding.grounding_chunks:
+            sources = [c.retrieved_context.title for c in grounding.grounding_chunks if c.retrieved_context and c.retrieved_context.title]
+            if sources:
+                answer += "\n\n---\n**Sources:** " + ", ".join(f"`{s}`" for s in sources[:5])
 
-        for chunk in response:
-            text = chunk.text
-            if text:
-                payload = json.dumps({"text": text})
-                yield f"data: {payload}\n\n"
+        # Stream in ~200-char chunks so the UI feels live
+        chunk_size = 200
+        for i in range(0, len(answer), chunk_size):
+            yield f"data: {json.dumps({'text': answer[i:i+chunk_size]})}\n\n"
 
-        # Signal end of stream
         yield f"data: {json.dumps({'done': True})}\n\n"
 
     except Exception as exc:
@@ -170,22 +236,42 @@ async def gemini_stream(request: ChatRequest, user: dict):
         yield f"data: {json.dumps({'error': str(exc)})}\n\n"
 
 
-# ─── Route ───────────────────────────────────────────────────────────────────
+# ─── Route ────────────────────────────────────────────────────────────────────────
 
-@router.post("/chat", summary="Streaming AI chat with Gemini")
+@router.post("/chat", summary="Streaming AI chat (OpenAI or Gemini File Search)")
 async def ai_chat(
     request: ChatRequest,
     current_user: dict = Depends(get_current_user),
+    db: Client = Depends(get_db),
 ):
-    """
-    Accepts a conversation history + optional repo/project context.
-    Streams Gemini 2.5 Flash token-by-token via Server-Sent Events.
-    """
+    """Streams responses. Uses Gemini File Search when use_code_index=True and a store exists."""
     if not request.messages:
         raise HTTPException(status_code=400, detail="No messages provided")
 
+    # ── Choose backend ─────────────────────────────────────────────────────────
+    stream_gen = None
+    if request.use_code_index and request.frontend_project_id and settings.gemini_api_key:
+        # Look up the ready Gemini store for this project
+        store_row = (
+            db.table("ugie_code_index_stores")
+            .select("store_name")
+            .eq("frontend_project_id", request.frontend_project_id)
+            .eq("status", "ready")
+            .order("last_synced_at", desc=True)
+            .limit(1)
+            .maybe_single()
+            .execute()
+        )
+        if store_row.data and store_row.data.get("store_name"):
+            stream_gen = gemini_stream_with_file_search(
+                request, current_user, store_row.data["store_name"]
+            )
+
+    if stream_gen is None:
+        stream_gen = openai_stream(request, current_user)
+
     return StreamingResponse(
-        gemini_stream(request, current_user),
+        stream_gen,
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
@@ -196,20 +282,10 @@ async def ai_chat(
 
 # ─── Task-Create Route ────────────────────────────────────────────────────────
 
-_TASK_EXTRACTION_PROMPT = """
-You are a task creation assistant embedded in a project management tool.
-Given a conversation, extract a task to create — or ask a follow-up if you need more information.
+_TASK_EXTRACTION_PROMPT = """You are a task creation assistant embedded in a project management tool.
+Given a conversation, extract a task to create - or ask a follow-up if needed.
 
-DB schema for the task record (all fields you can populate):
-  title          TEXT        — short imperative sentence, e.g. "Build login UI"
-  assignee       TEXT        — GitHub login or display name of the person responsible
-  priority       TEXT        — one of: low | medium | high | critical
-  deadline       DATE        — YYYY-MM-DD or null
-  tags           TEXT[]      — max 3 short lowercase words inferred from context
-  story_points   INT (1–13)  — effort estimate; default 1 if unclear
-  status                     — always "todo" for new tasks
-
-Return ONLY valid JSON — no markdown, no explanation — in this exact shape:
+Return ONLY valid JSON (no markdown) in this exact shape:
 {{
   "has_enough_info": true,
   "title": "...",
@@ -223,18 +299,16 @@ Return ONLY valid JSON — no markdown, no explanation — in this exact shape:
 }}
 
 Rules:
-- "has_enough_info" is true ONLY if "title" is present and non-empty.
-- If the user says "give a task to X" / "assign to X" but hasn't described the task,
-  set has_enough_info=false and followup_question="What should the task for [X] be? Briefly describe what needs to be done."
-- Use project member names/logins below to resolve "assignee" — match by first name or login.
-- Infer story_points from complexity (1=trivial, 3=easy, 5=medium, 8=hard, 13=very hard).
+- "has_enough_info" is true ONLY if a clear action + subject is present.
+- "priority" must be: low | medium | high | critical
+- "deadline" must be YYYY-MM-DD or null
+- "tags": max 3 short lowercase words
+- "story_points": 1-13
+- Use project member logins to resolve "assignee".
 - Write "title" as an action phrase (verb + object).
 
-Project members (login names):
-{collaborators}
-
-Today's date: {today}
-"""
+Project members: {collaborators}
+Today's date: {today}"""
 
 
 @router.post("/task-create", summary="Extract task from conversation and save to DB")
@@ -243,57 +317,43 @@ async def ai_task_create(
     current_user: dict = Depends(get_current_user),
     db: Client = Depends(get_db),
 ):
-    """
-    Uses Gemini to extract task fields from the conversation.
-    If enough info is present, saves to ugie_tasks and returns the created task.
-    Otherwise returns a follow-up question.
-    """
+    """Uses OpenAI to extract task fields from conversation and saves to DB."""
     try:
-        import google.generativeai as genai
+        from openai import AsyncOpenAI
 
-        api_key = settings.gemini_api_key
+        api_key = settings.openai_api_key
         if not api_key:
-            raise HTTPException(status_code=503, detail="GEMINI_API_KEY not configured")
+            raise HTTPException(status_code=503, detail="OPENAI_API_KEY not configured")
 
-        genai.configure(api_key=api_key)
+        client = AsyncOpenAI(api_key=api_key)
 
-        # Build collaborator list for the prompt
         collaborators_text = "None listed"
         if request.context and request.context.collaborators:
-            collaborators_text = ", ".join(
-                c.get("login", "?") for c in request.context.collaborators
-            )
+            collaborators_text = ", ".join(c.get("login", "?") for c in request.context.collaborators)
         elif request.context and request.context.top_contributors:
-            collaborators_text = ", ".join(
-                c.get("login", "?") for c in request.context.top_contributors
-            )
+            collaborators_text = ", ".join(c.get("login", "?") for c in request.context.top_contributors)
 
         system = _TASK_EXTRACTION_PROMPT.format(
             collaborators=collaborators_text,
             today=date.today().isoformat(),
         )
 
-        # Build conversation text for the extraction model
         conv_text = "\n".join(
             f"{'User' if m.role == 'user' else 'Assistant'}: {m.content}"
             for m in request.messages
         )
 
-        model = genai.GenerativeModel(
-            model_name="gemini-2.5-flash",
-            system_instruction=system,
-        )
-        response = model.generate_content(
-            f"Conversation:\n{conv_text}\n\nExtract the task as JSON.",
-            generation_config={"response_mime_type": "application/json"},
+        response = await client.chat.completions.create(
+            model=settings.openai_model,
+            messages=[
+                {"role": "system", "content": system},
+                {"role": "user", "content": f"Conversation:\n{conv_text}\n\nExtract the task as JSON."},
+            ],
+            response_format={"type": "json_object"},
+            max_tokens=512,
         )
 
-        raw = response.text.strip()
-        # Strip markdown code fences that Gemini occasionally adds
-        if raw.startswith("```"):
-            raw = raw.split("\n", 1)[-1]  # drop the ```json line
-            raw = raw.rsplit("```", 1)[0]  # drop trailing ```
-        raw = raw.strip()
+        raw = response.choices[0].message.content or "{}"
         extracted: dict = json.loads(raw)
 
     except json.JSONDecodeError as exc:

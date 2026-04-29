@@ -275,3 +275,129 @@ async def list_pulls(
         total=count_result.count or 0,
         pull_requests=[PullRequestOut(**c) for c in (result.data or [])],
     )
+
+
+@router.get(
+    "/{repo_id}/branches",
+    response_model=dict,
+    summary="List branches for a repo from GitHub",
+)
+async def list_branches(
+    repo_id: str,
+    current_user: dict = Depends(get_current_user),
+    db: Client = Depends(get_db),
+) -> dict:
+    """Fetch all branches for a repo directly from the GitHub API using the
+    stored user token.  Returns up to 1 000 branches (10 pages × 100)."""
+    # Resolve repo full_name from DB
+    repo_result = (
+        db.table("ugie_repositories")
+        .select("full_name")
+        .eq("id", repo_id)
+        .eq("user_id", current_user["id"])
+        .maybe_single()
+        .execute()
+    )
+    if not repo_result.data:
+        raise HTTPException(status_code=404, detail="Repository not found")
+
+    full_name: str = repo_result.data["full_name"]
+
+    from app.services.github_oauth import decrypt_token
+    from app.services import github_client as gh
+
+    try:
+        access_token = decrypt_token(current_user.get("encrypted_token", ""))
+        raw_branches = await gh.collect_all(
+            f"/repos/{full_name}/branches",
+            access_token,
+            max_items=1000,
+        )
+        branches = [
+            {
+                "name": b["name"],
+                "sha": b["commit"]["sha"],
+                "is_protected": b.get("protected", False),
+            }
+            for b in raw_branches
+        ]
+        return {"branches": branches, "total": len(branches)}
+    except Exception as exc:
+        logger.error("Failed to fetch branches from GitHub", extra={"error": str(exc), "repo": full_name})
+        raise HTTPException(status_code=502, detail=f"GitHub API error: {exc}") from exc
+
+
+@router.get(
+    "/{repo_id}/branch-activity",
+    response_model=dict,
+    summary="Branch activity — branches + open PRs enriched with head/base ref",
+)
+async def branch_activity(
+    repo_id: str,
+    current_user: dict = Depends(get_current_user),
+    db: Client = Depends(get_db),
+) -> dict:
+    """Returns branches and open PRs (with head_branch / base_branch from GitHub)
+    so the frontend can render the live branch visualisation."""
+    repo_result = (
+        db.table("ugie_repositories")
+        .select("full_name")
+        .eq("id", repo_id)
+        .eq("user_id", current_user["id"])
+        .maybe_single()
+        .execute()
+    )
+    if not repo_result.data:
+        raise HTTPException(status_code=404, detail="Repository not found")
+
+    full_name: str = repo_result.data["full_name"]
+
+    from app.services.github_oauth import decrypt_token
+    from app.services import github_client as gh
+
+    try:
+        access_token = decrypt_token(current_user.get("encrypted_token", ""))
+
+        # Fetch in parallel: branches + open PRs from GitHub
+        import asyncio
+        branches_task = gh.collect_all(
+            f"/repos/{full_name}/branches",
+            access_token,
+            max_items=100,
+        )
+        prs_task = gh.collect_all(
+            f"/repos/{full_name}/pulls?state=open",
+            access_token,
+            max_items=100,
+        )
+        raw_branches, raw_prs = await asyncio.gather(branches_task, prs_task)
+
+        branches = [
+            {
+                "name": b["name"],
+                "sha": b["commit"]["sha"],
+                "is_protected": b.get("protected", False),
+            }
+            for b in raw_branches
+        ]
+
+        prs = [
+            {
+                "number": pr["number"],
+                "title": pr["title"],
+                "state": pr["state"],
+                "author_login": (pr.get("user") or {}).get("login", ""),
+                "author_avatar": (pr.get("user") or {}).get("avatar_url", ""),
+                "head_branch": (pr.get("head") or {}).get("ref", ""),
+                "base_branch": (pr.get("base") or {}).get("ref", ""),
+                "created_at": pr.get("created_at", ""),
+                "draft": pr.get("draft", False),
+            }
+            for pr in raw_prs
+        ]
+
+        return {"branches": branches, "pull_requests": prs, "repo": full_name}
+
+    except Exception as exc:
+        logger.error("branch-activity fetch failed", extra={"error": str(exc), "repo": full_name})
+        raise HTTPException(status_code=502, detail=f"GitHub API error: {exc}") from exc

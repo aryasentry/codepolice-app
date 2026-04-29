@@ -55,19 +55,73 @@ async def get_collaborators(
     """
     repo = await _get_repo_or_404(repo_id, current_user["id"], db)
 
-    # Join collaborators with their github identity info
-    collab_res = (
-        db.table("ugie_repo_collaborators")
-        .select("permission, role_name, fetched_at, ugie_github_identities(github_login, github_id, avatar_url, name, site_user_id)")
-        .eq("repo_id", repo_id)
-        .order("permission")
-        .execute()
-    )
+    # ── Query collaborators + identities ─────────────────────────────────────
+    # Try PostgREST-style join first; fall back to two-step query if it fails
+    # (relationship hint may not be available on all Supabase project configurations)
+    collab_rows: list[dict] = []
+    try:
+        collab_res = (
+            db.table("ugie_repo_collaborators")
+            .select(
+                "permission, role_name, fetched_at, github_identity_id,"
+                "ugie_github_identities!github_identity_id(github_login, github_id, avatar_url, name, site_user_id)"
+            )
+            .eq("repo_id", repo_id)
+            .order("permission")
+            .execute()
+        )
+        collab_rows = collab_res.data or []
+        # Validate the join actually returned identity sub-objects (not just null rows)
+        if collab_rows and collab_rows[0].get("ugie_github_identities") is None:
+            raise ValueError("join returned no identity data — falling back to two-step")
+    except Exception as join_exc:
+        logger.warning("PostgREST join failed, using two-step query", extra={"error": str(join_exc)})
+        # Two-step fallback: fetch collaborator rows then fetch identities by IDs
+        try:
+            collab_res2 = (
+                db.table("ugie_repo_collaborators")
+                .select("permission, role_name, fetched_at, github_identity_id")
+                .eq("repo_id", repo_id)
+                .execute()
+            )
+            raw_collabs = collab_res2.data or []
+            identity_ids = list({r["github_identity_id"] for r in raw_collabs if r.get("github_identity_id")})
+            identity_map: dict[str, dict] = {}
+            if identity_ids:
+                id_res = (
+                    db.table("ugie_github_identities")
+                    .select("id, github_login, github_id, avatar_url, name, site_user_id")
+                    .in_("id", identity_ids)
+                    .execute()
+                )
+                identity_map = {r["id"]: r for r in (id_res.data or [])}
+            # Reconstruct the join result shape
+            for row in raw_collabs:
+                ident = identity_map.get(row.get("github_identity_id", ""), {})
+                collab_rows.append({
+                    "permission": row.get("permission", "read"),
+                    "role_name": row.get("role_name"),
+                    "fetched_at": row.get("fetched_at"),
+                    "ugie_github_identities": {
+                        "github_login": ident.get("github_login", ""),
+                        "github_id": ident.get("github_id"),
+                        "avatar_url": ident.get("avatar_url"),
+                        "name": ident.get("name"),
+                        "site_user_id": ident.get("site_user_id"),
+                    } if ident else {},
+                })
+        except Exception as fallback_exc:
+            logger.error("Two-step collaborator query also failed", extra={"error": str(fallback_exc)})
+            raise HTTPException(status_code=503, detail=f"Collaborator query failed: {fallback_exc}")
 
     # Gather commit/issue/PR stats per login
     all_commits = db.table("ugie_commits").select("author_login").eq("repo_id", repo_id).execute().data or []
     all_issues  = db.table("ugie_issues").select("assignee_login, state").eq("repo_id", repo_id).execute().data or []
-    all_prs     = db.table("ugie_pull_requests").select("author_login, state, merged").eq("repo_id", repo_id).execute().data or []
+    try:
+        all_prs = db.table("ugie_pull_requests").select("author_login, state, merged").eq("repo_id", repo_id).execute().data or []
+    except Exception:
+        logger.warning("ugie_pull_requests table not available — skipping PR stats")
+        all_prs = []
 
     # Build per-login stats dicts
     stats: dict[str, dict] = {}
@@ -92,7 +146,7 @@ async def get_collaborators(
                 stats[login]["merged_prs"] += 1
 
     enriched = []
-    for row in (collab_res.data or []):
+    for row in collab_rows:
         identity = row.get("ugie_github_identities") or {}
         login = identity.get("github_login", "")
         user_stats = stats.get(login, {"commits": 0, "assigned_issues": 0, "closed_issues": 0, "opened_prs": 0, "merged_prs": 0})
@@ -185,7 +239,11 @@ async def get_board(
     await _get_repo_or_404(repo_id, current_user["id"], db)
 
     issues = db.table("ugie_issues").select("*").eq("repo_id", repo_id).order("updated_at", desc=True).limit(200).execute().data or []
-    prs    = db.table("ugie_pull_requests").select("*").eq("repo_id", repo_id).order("updated_at", desc=True).limit(200).execute().data or []
+    try:
+        prs = db.table("ugie_pull_requests").select("*").eq("repo_id", repo_id).order("updated_at", desc=True).limit(200).execute().data or []
+    except Exception:
+        logger.warning("ugie_pull_requests table not available — skipping PR board data")
+        prs = []
 
     board: dict[str, list] = {"todo": [], "in_progress": [], "review": [], "done": []}
 

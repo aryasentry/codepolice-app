@@ -222,6 +222,69 @@ BEGIN
     END IF;
 END $$;
 
+-- ─── ugie_milestones ─────────────────────────────────────────────────────
+-- Project milestones with checklist features stored as JSONB.
+CREATE TABLE IF NOT EXISTS ugie_milestones (
+    id                  UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    frontend_project_id TEXT NOT NULL,
+    title               TEXT NOT NULL,
+    description         TEXT DEFAULT '',
+    deadline            DATE,
+    -- [{id, text, done}] array stored as JSONB for schema flexibility
+    features            JSONB NOT NULL DEFAULT '[]',
+    created_by          TEXT,
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_ugie_milestones_project
+    ON ugie_milestones(frontend_project_id);
+CREATE INDEX IF NOT EXISTS idx_ugie_milestones_deadline
+    ON ugie_milestones(deadline) WHERE deadline IS NOT NULL;
+
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_trigger WHERE tgname = 'trg_ugie_milestones_updated_at'
+    ) THEN
+        CREATE TRIGGER trg_ugie_milestones_updated_at
+        BEFORE UPDATE ON ugie_milestones
+        FOR EACH ROW EXECUTE FUNCTION ugie_set_updated_at();
+    END IF;
+END $$;
+
+-- ─── ugie_live_coding_events ─────────────────────────────────────────────────
+-- Persisted activity from the CodePolice VS Code extension.
+-- Written by the UGIE backend on every live-coding page refresh.
+CREATE TABLE IF NOT EXISTS ugie_live_coding_events (
+    id                  UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    -- Logical project this event belongs to (frontend localStorage UUID)
+    frontend_project_id TEXT NOT NULL,
+    -- CodePolice-assigned ID (used for upsert dedup)
+    cp_id               TEXT,
+    file_path           TEXT,
+    summary             TEXT,
+    description         TEXT,
+    classification      TEXT,
+    on_task_score       FLOAT,
+    task_key            TEXT,
+    github_user         TEXT,
+    workspace_path      TEXT,
+    -- Timestamp as reported by CodePolice (may differ from ingested_at)
+    cp_created_at       TIMESTAMPTZ,
+    ingested_at         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+
+    -- Prevent double-inserting the same CodePolice item for the same project
+    UNIQUE(frontend_project_id, cp_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_ugie_lce_project
+    ON ugie_live_coding_events(frontend_project_id);
+CREATE INDEX IF NOT EXISTS idx_ugie_lce_created
+    ON ugie_live_coding_events(cp_created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_ugie_lce_user
+    ON ugie_live_coding_events(github_user);
+
 -- ─── health ping table (used by DB connectivity check) ───────────────────────
 CREATE TABLE IF NOT EXISTS ugie_health_ping (
     id SERIAL PRIMARY KEY
@@ -304,3 +367,61 @@ CREATE INDEX IF NOT EXISTS idx_ugie_repo_collaborators_repo_id
     ON ugie_repo_collaborators(repo_id);
 CREATE INDEX IF NOT EXISTS idx_ugie_repo_collaborators_identity
     ON ugie_repo_collaborators(github_identity_id);
+
+-- ─── ugie_code_index_stores ───────────────────────────────────────────────────
+-- Gemini File Search stores per project (one per repo)
+CREATE TABLE IF NOT EXISTS ugie_code_index_stores (
+    id                   UUID        PRIMARY KEY DEFAULT gen_random_uuid(),
+    frontend_project_id  TEXT        NOT NULL,
+    repo_full_name       TEXT        NOT NULL,
+    store_name           TEXT        NOT NULL DEFAULT '',
+    file_count           INTEGER     NOT NULL DEFAULT 0,
+    status               TEXT        NOT NULL DEFAULT 'pending'
+                                     CHECK (status IN ('pending','indexing','ready','error')),
+    error_message        TEXT,
+    last_synced_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    created_at           TIMESTAMPTZ NOT NULL DEFAULT now(),
+
+    CONSTRAINT ugie_code_index_stores_project_repo_key
+        UNIQUE (frontend_project_id, repo_full_name)
+);
+
+CREATE INDEX IF NOT EXISTS idx_ugie_code_index_stores_project
+    ON ugie_code_index_stores (frontend_project_id);
+
+ALTER TABLE ugie_code_index_stores DISABLE ROW LEVEL SECURITY;
+
+-- ─── ugie_code_query_results ──────────────────────────────────────────────────
+-- Saved answers from Gemini File Search
+CREATE TABLE IF NOT EXISTS ugie_code_query_results (
+    id                   UUID        PRIMARY KEY DEFAULT gen_random_uuid(),
+    frontend_project_id  TEXT,
+    store_name           TEXT        NOT NULL,
+    question             TEXT        NOT NULL,
+    answer               TEXT        NOT NULL,
+    sources              TEXT[]      NOT NULL DEFAULT '{}',
+    created_at           TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_ugie_code_query_results_project
+    ON ugie_code_query_results (frontend_project_id, created_at DESC);
+
+ALTER TABLE ugie_code_query_results DISABLE ROW LEVEL SECURITY;
+
+-- ─── ugie_code_graphs ─────────────────────────────────────────────────────────
+-- Neo4j code relationship graph snapshots persisted in Supabase
+CREATE TABLE IF NOT EXISTS ugie_code_graphs (
+    id                   UUID        PRIMARY KEY DEFAULT gen_random_uuid(),
+    frontend_project_id  TEXT        NOT NULL,
+    prompt               TEXT        NOT NULL,
+    summary              TEXT        NOT NULL DEFAULT '',
+    graph_json           JSONB       NOT NULL DEFAULT '{"nodes":[],"edges":[]}'::jsonb,
+    node_count           INTEGER     NOT NULL DEFAULT 0,
+    edge_count           INTEGER     NOT NULL DEFAULT 0,
+    created_at           TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_ugie_code_graphs_project
+    ON ugie_code_graphs (frontend_project_id, created_at DESC);
+
+ALTER TABLE ugie_code_graphs DISABLE ROW LEVEL SECURITY;

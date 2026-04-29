@@ -7,6 +7,7 @@ LABEL maintainer="UGIE Team" \
 # System dependencies
 RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
+    git \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
@@ -19,7 +20,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY app/ ./app/
 
 # Non-root user for security
-RUN useradd -m -u 1000 ugie && chown -R ugie:ugie /app
+RUN useradd -m -u 1000 ugie && mkdir -p /app/data && chown -R ugie:ugie /app
 USER ugie
 
 EXPOSE 8000

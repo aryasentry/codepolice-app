@@ -446,6 +446,37 @@ CREATE OR REPLACE TRIGGER trg_ugie_issues_updated_at
     FOR EACH ROW EXECUTE FUNCTION ugie_set_updated_at();
 
 -- ─────────────────────────────────────────────────────────────
+-- A6b. UGIE_PULL_REQUESTS
+--      GitHub pull requests ingested per repo.
+-- ─────────────────────────────────────────────────────────────
+CREATE TABLE IF NOT EXISTS ugie_pull_requests (
+    id                  UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    repo_id             UUID NOT NULL REFERENCES ugie_repositories(id) ON DELETE CASCADE,
+    number              INT NOT NULL,
+    title               TEXT NOT NULL,
+    state               TEXT NOT NULL,
+    author_login        TEXT,
+    merged              BOOLEAN NOT NULL DEFAULT FALSE,
+    additions           INT NOT NULL DEFAULT 0,
+    deletions           INT NOT NULL DEFAULT 0,
+    changed_files       INT NOT NULL DEFAULT 0,
+    created_at          TIMESTAMPTZ NOT NULL,
+    updated_at          TIMESTAMPTZ NOT NULL,
+    closed_at           TIMESTAMPTZ,
+    merged_at           TIMESTAMPTZ,
+    ingested_at         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+
+    CONSTRAINT ugie_pull_requests_repo_id_number_key UNIQUE (repo_id, number)
+);
+
+CREATE INDEX IF NOT EXISTS idx_ugie_pull_requests_repo_id ON ugie_pull_requests USING btree (repo_id);
+CREATE INDEX IF NOT EXISTS idx_ugie_pull_requests_state   ON ugie_pull_requests USING btree (state);
+
+CREATE OR REPLACE TRIGGER trg_ugie_pull_requests_updated_at
+    BEFORE UPDATE ON ugie_pull_requests
+    FOR EACH ROW EXECUTE FUNCTION ugie_set_updated_at();
+
+-- ─────────────────────────────────────────────────────────────
 -- A7. UGIE_WEBHOOK_EVENTS
 --     Raw GitHub webhook payloads for async processing.
 -- ─────────────────────────────────────────────────────────────
@@ -554,6 +585,7 @@ ALTER TABLE ugie_repositories            DISABLE ROW LEVEL SECURITY;
 ALTER TABLE ugie_commits                 DISABLE ROW LEVEL SECURITY;
 ALTER TABLE ugie_issues                  DISABLE ROW LEVEL SECURITY;
 ALTER TABLE ugie_webhook_events          DISABLE ROW LEVEL SECURITY;
+ALTER TABLE ugie_pull_requests           DISABLE ROW LEVEL SECURITY;
 ALTER TABLE ugie_repo_collaborators      DISABLE ROW LEVEL SECURITY;
 ALTER TABLE ugie_contribution_snapshots  DISABLE ROW LEVEL SECURITY;
 ALTER TABLE ugie_tasks                   DISABLE ROW LEVEL SECURITY;
@@ -636,6 +668,152 @@ ORDER BY fc.processed_at DESC;
 
 COMMENT ON VIEW developer_activity IS 'Cross-schema view: CodePolice change data enriched with ugie GitHub identity and repo context.';
 
+
+-- ─────────────────────────────────────────────────────────────
+-- A11. UGIE_PROJECTS
+--      Frontend project metadata (name, deadline, linked repo).
+--      The id is used as frontend_project_id in ugie_tasks.
+-- ─────────────────────────────────────────────────────────────
+CREATE TABLE IF NOT EXISTS ugie_projects (
+    id             UUID        PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id        UUID        NOT NULL REFERENCES ugie_users(id) ON DELETE CASCADE,
+    name           TEXT        NOT NULL,
+    description    TEXT        NOT NULL DEFAULT '',
+    deadline       DATE,
+    status         TEXT        NOT NULL DEFAULT 'active'
+                               CHECK (status IN ('active', 'completed', 'archived')),
+    repo_id        UUID        REFERENCES ugie_repositories(id) ON DELETE SET NULL,
+    repo_full_name TEXT,
+    team_members   JSONB       NOT NULL DEFAULT '[]'::jsonb,
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_ugie_projects_user_id
+    ON ugie_projects USING btree (user_id);
+
+CREATE OR REPLACE TRIGGER trg_ugie_projects_updated_at
+    BEFORE UPDATE ON ugie_projects
+    FOR EACH ROW EXECUTE FUNCTION ugie_set_updated_at();
+
+-- ─────────────────────────────────────────────────────────────
+-- A12. UGIE_CHAT_MESSAGES  (group chat per project)
+-- ─────────────────────────────────────────────────────────────
+
+CREATE TABLE IF NOT EXISTS ugie_chat_messages (
+    id             UUID        PRIMARY KEY DEFAULT gen_random_uuid(),
+    project_id     TEXT        NOT NULL,
+    sender_login   TEXT        NOT NULL,
+    sender_name    TEXT        NOT NULL,
+    sender_avatar  TEXT,
+    role           TEXT        NOT NULL DEFAULT 'user'
+                               CHECK (role IN ('user', 'ai', 'system')),
+    content        TEXT        NOT NULL,
+    metadata       JSONB       NOT NULL DEFAULT '{}'::jsonb,
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_ugie_chat_messages_project
+    ON ugie_chat_messages USING btree (project_id, created_at DESC);
+
+ALTER TABLE ugie_chat_messages       DISABLE ROW LEVEL SECURITY;
+
+-- ─────────────────────────────────────────────────────────────
+-- A13. UGIE_CHAT_DETECTIONS
+--    Every item the AI detects from group chat gets one row:
+--    tasks, decisions, deadlines, reminders, instructions, blockers.
+--    Tasks ALSO get a row in ugie_tasks; task_id links them.
+-- ─────────────────────────────────────────────────────────────
+
+CREATE TABLE IF NOT EXISTS ugie_chat_detections (
+    id                UUID        PRIMARY KEY DEFAULT gen_random_uuid(),
+    project_id        TEXT        NOT NULL,
+    source_message_id UUID        REFERENCES ugie_chat_messages(id) ON DELETE SET NULL,
+    type              TEXT        NOT NULL
+                                  CHECK (type IN ('task','decision','deadline','reminder','instruction','blocker')),
+    title             TEXT        NOT NULL,
+    assignee_login    TEXT,            -- github login of who this is directed at
+    deadline          DATE,
+    priority          TEXT        NOT NULL DEFAULT 'medium'
+                                  CHECK (priority IN ('low','medium','high','critical')),
+    task_id           UUID        REFERENCES ugie_tasks(id) ON DELETE SET NULL,
+    status            TEXT        NOT NULL DEFAULT 'open'
+                                  CHECK (status IN ('open','acknowledged','done','dismissed')),
+    metadata          JSONB       NOT NULL DEFAULT '{}'::jsonb,
+    created_at        TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_ugie_chat_detections_project
+    ON ugie_chat_detections USING btree (project_id, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_ugie_chat_detections_assignee
+    ON ugie_chat_detections USING btree (project_id, assignee_login);
+
+CREATE INDEX IF NOT EXISTS idx_ugie_chat_detections_type
+    ON ugie_chat_detections USING btree (project_id, type);
+
+ALTER TABLE ugie_chat_detections     DISABLE ROW LEVEL SECURITY;
+
+-- ─────────────────────────────────────────────────────────────
+-- CODE INDEX — Gemini File Search stores per project
+-- ─────────────────────────────────────────────────────────────
+CREATE TABLE IF NOT EXISTS ugie_code_index_stores (
+    id                   UUID        PRIMARY KEY DEFAULT gen_random_uuid(),
+    frontend_project_id  TEXT        NOT NULL,
+    repo_full_name       TEXT        NOT NULL,
+    store_name           TEXT        NOT NULL DEFAULT '',
+    file_count           INTEGER     NOT NULL DEFAULT 0,
+    status               TEXT        NOT NULL DEFAULT 'pending'
+                                     CHECK (status IN ('pending','indexing','ready','error')),
+    error_message        TEXT,
+    last_synced_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    created_at           TIMESTAMPTZ NOT NULL DEFAULT now(),
+
+    CONSTRAINT ugie_code_index_stores_project_repo_key
+        UNIQUE (frontend_project_id, repo_full_name)
+);
+
+CREATE INDEX IF NOT EXISTS idx_ugie_code_index_stores_project
+    ON ugie_code_index_stores (frontend_project_id);
+
+ALTER TABLE ugie_code_index_stores DISABLE ROW LEVEL SECURITY;
+
+-- ─────────────────────────────────────────────────────────────
+-- CODE QUERY RESULTS — saved Gemini file-search answers
+-- ─────────────────────────────────────────────────────────────
+CREATE TABLE IF NOT EXISTS ugie_code_query_results (
+    id                   UUID        PRIMARY KEY DEFAULT gen_random_uuid(),
+    frontend_project_id  TEXT,
+    store_name           TEXT        NOT NULL,
+    question             TEXT        NOT NULL,
+    answer               TEXT        NOT NULL,
+    sources              TEXT[]      NOT NULL DEFAULT '{}',
+    created_at           TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_ugie_code_query_results_project
+    ON ugie_code_query_results (frontend_project_id, created_at DESC);
+
+ALTER TABLE ugie_code_query_results DISABLE ROW LEVEL SECURITY;
+
+-- ─────────────────────────────────────────────────────────────
+-- CODE GRAPHS — Neo4j graph snapshots persisted in Supabase
+-- ─────────────────────────────────────────────────────────────
+CREATE TABLE IF NOT EXISTS ugie_code_graphs (
+    id                   UUID        PRIMARY KEY DEFAULT gen_random_uuid(),
+    frontend_project_id  TEXT        NOT NULL,
+    prompt               TEXT        NOT NULL,
+    summary              TEXT        NOT NULL DEFAULT '',
+    graph_json           JSONB       NOT NULL DEFAULT '{"nodes":[],"edges":[]}'::jsonb,
+    node_count           INTEGER     NOT NULL DEFAULT 0,
+    edge_count           INTEGER     NOT NULL DEFAULT 0,
+    created_at           TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_ugie_code_graphs_project
+    ON ugie_code_graphs (frontend_project_id, created_at DESC);
+
+ALTER TABLE ugie_code_graphs DISABLE ROW LEVEL SECURITY;
 
 -- ─────────────────────────────────────────────────────────────
 -- DONE
